@@ -54,7 +54,7 @@
            width: min(440px, 92vw); padding: 16px; }
   dialog::backdrop { background: rgba(0,0,0,0.4); }
   dialog h3 { margin: 14px 0 6px; font-size: 14px; }
-  dialog input[type=text], dialog input[type=number], dialog textarea {
+  dialog input[type=text], dialog input[type=number], dialog textarea, dialog select {
     width: 100%; font: inherit; padding: 6px; border: 1px solid var(--line); border-radius: 6px;
     background: var(--cell); color: var(--fg); }
   #msList { list-style: none; padding: 0; margin: 0 0 6px; }
@@ -87,8 +87,13 @@
   </div>
 
   <h3>Zahlenziel aus Google Sheet (optional)</h3>
-  <p class="hint">Sheet über „Datei → Freigeben → Im Web veröffentlichen“ als CSV veröffentlichen und den Link hier einfügen. Es wird der letzte Wert der Spalte verwendet.</p>
-  <input id="sheetUrl" type="text" placeholder="https://docs.google.com/…/pub?output=csv">
+  <p class="hint">Sheet über „Datei → Freigeben → Im Web veröffentlichen“ als CSV veröffentlichen und den Link hier einfügen.</p>
+  <select id="sheetMode">
+    <option value="last">Letzter Wert (z. B. Gewicht)</option>
+    <option value="count">Tage zählen: jedes TRUE im Jahr zählt +1 (z. B. Sport)</option>
+    <option value="reset">Serie: TRUE setzt auf 0 zurück (z. B. Alkohol)</option>
+  </select>
+  <input id="sheetUrl" type="text" placeholder="https://docs.google.com/…/pub?output=csv" style="margin-top:6px">
   <div class="row" style="margin-top:6px">
     <input id="sheetCol" type="text" placeholder="Spalte, z. B. Gewicht">
     <input id="sheetStart" type="number" step="any" placeholder="Start">
@@ -126,6 +131,11 @@ let state = load();
 // ---------- Progress (0..1) of a field, or null if it has none ----------
 function progress(cell) {
   const s = cell.sheet;
+  // Day goals (count / streak): progress = days reached / target days
+  if (s && s.mode && s.mode !== 'last' && s.current != null && s.target) {
+    return { value: Math.min(s.current / s.target, 1), label: `${s.current}/${s.target} Tage` };
+  }
+  // Number goal (e.g. weight): progress from start value to target value
   if (s && s.current != null && s.start != null && s.target != null && s.start !== s.target) {
     const p = (s.start - s.current) / (s.start - s.target);
     return { value: Math.min(Math.max(p, 0), 1), label: `${s.current} → ${s.target}` };
@@ -220,6 +230,8 @@ function openEditor(i) {
   editCell = state.cells[i];
   const s = editCell.sheet || {};
   $('goalText').value = editCell.text;
+  $('sheetMode').value = s.mode || 'last';
+  $('sheetStart').style.display = $('sheetMode').value === 'last' ? '' : 'none';
   $('sheetUrl').value = s.url || '';
   $('sheetCol').value = s.column || '';
   $('sheetStart').value = s.start ?? '';
@@ -265,8 +277,12 @@ $('goalText').oninput = () => { editCell.text = $('goalText').value.trim(); chan
 function readSheetFields() {
   const url = $('sheetUrl').value.trim();
   const num = v => (v === '' ? null : Number(v));
+  const mode = $('sheetMode').value;
+  // The start value is only needed for "last value" goals
+  $('sheetStart').style.display = mode === 'last' ? '' : 'none';
   editCell.sheet = url ? {
     url,
+    mode,
     column: $('sheetCol').value.trim(),
     start: num($('sheetStart').value),
     target: num($('sheetTarget').value),
@@ -274,7 +290,7 @@ function readSheetFields() {
   } : null;
   changed();
 }
-['sheetUrl', 'sheetCol', 'sheetStart', 'sheetTarget'].forEach(id => $(id).oninput = readSheetFields);
+['sheetMode', 'sheetUrl', 'sheetCol', 'sheetStart', 'sheetTarget'].forEach(id => $(id).oninput = readSheetFields);
 
 $('clearCell').onclick = () => {
   Object.assign(editCell, emptyCell());
@@ -307,9 +323,23 @@ async function loadSheetValues() {
       const rows = parseCsv(await (await fetch(s.url)).text());
       const col = rows[0].findIndex(h => h.trim().toLowerCase() === s.column.toLowerCase());
       if (col < 0) continue;
-      // German number format "72,5" -> 72.5
-      const numbers = rows.slice(1).map(r => parseFloat((r[col] || '').replace(',', '.'))).filter(n => !isNaN(n));
-      if (numbers.length) s.current = numbers[numbers.length - 1];
+      const data = rows.slice(1);   // one row per day, first column = date
+      const isTrue = r => (r[col] || '').trim().toUpperCase() === 'TRUE';
+
+      if (s.mode === 'count') {
+        // Count TRUE days, only in the year written in the title (e.g. "2027")
+        const year = state.title.trim();
+        s.current = data.filter(r => (r[0] || '').startsWith(year) && isTrue(r)).length;
+      } else if (s.mode === 'reset') {
+        // Count days since the last TRUE (every TRUE resets the streak to 0)
+        let streak = 0;
+        for (const r of data) streak = isTrue(r) ? 0 : streak + 1;
+        s.current = streak;
+      } else {
+        // Last number in the column; German number format "72,5" -> 72.5
+        const numbers = data.map(r => parseFloat((r[col] || '').replace(',', '.'))).filter(n => !isNaN(n));
+        if (numbers.length) s.current = numbers[numbers.length - 1];
+      }
     } catch (e) {
       console.warn('Could not load sheet for', cell.text, e);
     }
